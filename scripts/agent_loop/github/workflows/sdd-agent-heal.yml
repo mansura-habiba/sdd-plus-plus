@@ -1,0 +1,259 @@
+name: SDD agent heal
+run-name: "SDD agent heal · ${{ github.event.workflow_run.head_branch || github.event.pull_request.head.ref }}"
+
+# Self-healing half of the loop, for branches named agent/<issue>.
+#   heal   A CI run failed. Classify the failure, act on the class, within a budget.
+#   ready  Every check on the head is green and interrogate is clean. Leave draft.
+#   review The owner requested changes. Address the threads.
+
+on:
+  workflow_run:
+    workflows: ["Governance gate", "Tests"]
+    types: [completed]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: write
+  checks: read
+
+env:
+  MAX_HEAL: ${{ vars.SDD_AGENT_MAX_HEAL || '3' }}
+
+jobs:
+  heal:
+    if: >-
+      vars.SDD_AGENT_LOOP_ENABLED == 'true' &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      startsWith(github.event.workflow_run.head_branch, 'agent/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: sdd-agent-heal-${{ github.event.workflow_run.head_branch }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      WORKFLOW: ${{ github.event.workflow_run.name }}
+    steps:
+      - id: app
+        if: vars.SDD_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.SDD_BOT_APP_ID }}
+          private-key: ${{ secrets.SDD_BOT_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_branch }}
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token || github.token }}
+
+      - uses: ./.github/actions/sdd-agent-setup
+
+      - name: Budget and preconditions
+        id: ctx
+        run: |
+          issue="${BRANCH#agent/}"
+          echo "issue=$issue" >> "$GITHUB_OUTPUT"
+          echo "task=.governance/tasks/GH-$issue.task.yaml" >> "$GITHUB_OUTPUT"
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            echo "Branch moved past the failed head. A newer run owns it."; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if gh issue view "$issue" --json labels --jq '.labels[].name' | grep -qx "sdd:stop"; then
+            echo "Stopped by a human."; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+          [ -n "$pr" ] || { echo "No open PR."; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          comments=$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --paginate --jq '.[].body')
+          if [ "$RUN_ATTEMPT" -le 1 ] && printf '%s' "$comments" | grep -F "<!-- sdd-heal-attempt -->" | grep -F "[$WORKFLOW]" | grep -qF "${HEAD_SHA:0:7}"; then
+            echo "This head already has a heal attempt for $WORKFLOW."; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          used=$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --paginate --jq '[.[] | select(.body | contains("<!-- sdd-heal-attempt -->"))] | length')
+          attempt=$((used + 1))
+          echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
+          if [ "$attempt" -gt "$MAX_HEAL" ]; then
+            gh pr comment "$pr" --body "Repair budget spent ($MAX_HEAL attempts). Handing this to a person. Latest failure: [$WORKFLOW]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID)."
+            gh issue edit "$issue" --add-label "sdd:human-required" --remove-label "sdd:verifying" || true
+            echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          gh pr comment "$pr" --body "Heal attempt $attempt of $MAX_HEAL for [$WORKFLOW]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID) on \`${HEAD_SHA:0:7}\`. <!-- sdd-heal-attempt -->"
+          mkdir -p .sdd-ci
+          gh run view "$RUN_ID" --log-failed | tail -n 400 > .sdd-ci/failed.log || true
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+      - name: Agent classifies and repairs
+        id: agent
+        if: steps.ctx.outputs.go == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          allowed_bots: ${{ vars.SDD_AGENT_ALLOWED_BOTS }}
+          plugin_marketplaces: https://github.com/cursor/plugins.git
+          plugins: pstack@cursor-plugins
+          prompt: >-
+            /pstack:poteto-mode Read scripts/agent_loop/prompts/heal.md and follow it.
+            Task id: GH-${{ steps.ctx.outputs.issue }}. Task card: ${{ steps.ctx.outputs.task }}.
+            Failed workflow: ${{ github.event.workflow_run.name }}. Log excerpt: .sdd-ci/failed.log.
+            Attempt ${{ steps.ctx.outputs.attempt }} of ${{ env.MAX_HEAL }}. Run attempt of the failed workflow: ${{ github.event.workflow_run.run_attempt }}.
+          claude_args: >-
+            --mcp-config scripts/agent_loop/mcp.json
+            --max-turns 80
+            --allowedTools "mcp__sdd-governance,Read,Write,Edit,Glob,Grep,Agent,Skill,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git merge-base:*),Bash(git show:*),Bash(git fetch:*),Bash(sdd validate:*),Bash(pytest:*),Bash(python -m pytest:*),Bash(rg:*),Bash(ls:*)"
+            --disallowedTools "Bash(git push:*),Bash(git rebase:*),Bash(git reset --hard:*),Bash(gh:*),Bash(sdd plan accept:*),Bash(curl:*),Bash(pip:*)"
+            --json-schema '{"type":"object","properties":{"class":{"type":"string","enum":["flake","stale-base","defect","out-of-scope","unknown"]},"summary":{"type":"string"}},"required":["class","summary"]}'
+
+      - name: Act on the classification
+        if: steps.ctx.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          CLASS: ${{ fromJSON(steps.agent.outputs.structured_output || '{"class":"unknown"}').class }}
+          SUMMARY: ${{ fromJSON(steps.agent.outputs.structured_output || '{"summary":"No structured output."}').summary }}
+          ISSUE: ${{ steps.ctx.outputs.issue }}
+          TASK: ${{ steps.ctx.outputs.task }}
+          PR: ${{ steps.ctx.outputs.pr }}
+        run: |
+          escalate() {
+            git add -A .governance && git commit -m "Heal record for #$ISSUE" || true
+            git push origin "HEAD:$BRANCH" || true
+            gh pr comment "$PR" --body "Heal stopped (class \`$CLASS\`): $1"$'\n\n'"$SUMMARY"
+            gh issue edit "$ISSUE" --add-label "sdd:human-required" --remove-label "sdd:verifying" || true
+            exit 0
+          }
+          case "$CLASS" in
+            flake)
+              # pstack babysit: a flake earns one fresh build, never a second.
+              [ "$RUN_ATTEMPT" -le 1 ] || escalate "the same failure repeated after a rerun, so it is not a flake."
+              gh run rerun "$RUN_ID" ;;
+            stale-base)
+              base="${{ github.event.repository.default_branch }}"
+              git fetch origin "$base"
+              git rebase "origin/$base" || { git rebase --abort; escalate "rebasing onto $base conflicts."; }
+              python scripts/agent_loop/diff_guard.py --task "$TASK" --base "origin/$base" --strict || escalate "the rebased diff leaves the ticket's bounds."
+              git push --force-with-lease="$BRANCH:$HEAD_SHA" origin "HEAD:$BRANCH" ;;
+            defect)
+              python scripts/agent_loop/diff_guard.py --task "$TASK" --strict || escalate "the fix leaves the ticket's bounds. Nothing was pushed."
+              git add -A .governance && git commit -m "Heal record for #$ISSUE" || true
+              [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ] || escalate "the agent classified a defect but committed no fix."
+              git push origin "HEAD:$BRANCH" ;;
+            *) escalate "a person needs to decide the next step." ;;
+          esac
+          gh pr comment "$PR" --body "Heal: \`$CLASS\`. $SUMMARY"
+
+  ready:
+    if: >-
+      vars.SDD_AGENT_LOOP_ENABLED == 'true' &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'agent/')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sdd-agent-heal-${{ github.event.workflow_run.head_branch }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet pyyaml
+      - name: All checks green, verdict clean, diff in bounds
+        run: |
+          issue="${BRANCH#agent/}"
+          pr=$(gh pr list --head "$BRANCH" --state open --json number,isDraft --jq '.[0] | select(.isDraft) | .number')
+          [ -n "$pr" ] || { echo "No open draft PR. Nothing to do."; exit 0; }
+          [ "$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)" = "$HEAD_SHA" ] || { echo "Head moved."; exit 0; }
+          pending=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs" --paginate \
+            --jq '[.check_runs[] | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not))] | length')
+          [ "$pending" = "0" ] || { echo "$pending checks still running or not green."; exit 0; }
+          verdict=$(head -n1 ".governance/harness/runs/GH-$issue/interrogate.md" 2>/dev/null || true)
+          if [ "$verdict" != "verdict: clean" ]; then
+            gh pr comment "$pr" --body "CI is green, but the interrogate verdict is \`${verdict:-missing}\`. A person needs to look before this leaves draft."
+            gh issue edit "$issue" --add-label "sdd:human-required" || true; exit 0
+          fi
+          python scripts/agent_loop/diff_guard.py --task ".governance/tasks/GH-$issue.task.yaml" \
+            --base "origin/${{ github.event.repository.default_branch }}" --strict
+          owner=$(python -c "import yaml; print(yaml.safe_load(open('.governance/tasks/GH-$issue.task.yaml'))['ownership']['author'].lstrip('@'))")
+          gh pr ready "$pr"
+          gh pr edit "$pr" --add-label "sdd:verified" --add-reviewer "$owner" || gh pr edit "$pr" --add-label "sdd:verified"
+          gh issue edit "$issue" --add-label "sdd:verified" --remove-label "sdd:verifying" || true
+          gh pr comment "$pr" --body "Verified: every check is green on \`${HEAD_SHA:0:7}\`, interrogate is clean, and the diff stays inside the ticket. Ready for your review, @$owner. The loop does not merge."
+
+  review:
+    if: >-
+      vars.SDD_AGENT_LOOP_ENABLED == 'true' &&
+      github.event_name == 'pull_request_review' &&
+      github.event.review.state == 'changes_requested' &&
+      startsWith(github.event.pull_request.head.ref, 'agent/') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: sdd-agent-heal-${{ github.event.pull_request.head.ref }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - id: app
+        if: vars.SDD_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.SDD_BOT_APP_ID }}
+          private-key: ${{ secrets.SDD_BOT_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token || github.token }}
+      - uses: ./.github/actions/sdd-agent-setup
+      - id: ctx
+        env:
+          REVIEW_BODY: ${{ github.event.review.body }}
+        run: |
+          issue="${BRANCH#agent/}"
+          echo "issue=$issue" >> "$GITHUB_OUTPUT"
+          mkdir -p .sdd-ci
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews/${{ github.event.review.id }}/comments" \
+            --jq '[.[] | {id, path, line, body}]' > .sdd-ci/review.json
+          printf '%s\n' "$REVIEW_BODY" > .sdd-ci/review-body.md
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          allowed_bots: ${{ vars.SDD_AGENT_ALLOWED_BOTS }}
+          plugin_marketplaces: https://github.com/cursor/plugins.git
+          plugins: pstack@cursor-plugins
+          prompt: >-
+            /pstack:poteto-mode Read scripts/agent_loop/prompts/review.md and follow it.
+            Task id: GH-${{ steps.ctx.outputs.issue }}. Task card: .governance/tasks/GH-${{ steps.ctx.outputs.issue }}.task.yaml.
+            Inline comments: .sdd-ci/review.json. Review summary: .sdd-ci/review-body.md.
+          claude_args: >-
+            --mcp-config scripts/agent_loop/mcp.json
+            --max-turns 80
+            --allowedTools "mcp__sdd-governance,Read,Write,Edit,Glob,Grep,Agent,Skill,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(sdd validate:*),Bash(pytest:*),Bash(python -m pytest:*),Bash(rg:*),Bash(ls:*)"
+            --disallowedTools "Bash(git push:*),Bash(gh:*),Bash(sdd plan accept:*),Bash(curl:*),Bash(pip:*)"
+      - name: Guard, push, reply
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          ISSUE: ${{ steps.ctx.outputs.issue }}
+        run: |
+          python scripts/agent_loop/diff_guard.py --task ".governance/tasks/GH-$ISSUE.task.yaml" --strict
+          git add -A .governance && git commit -m "Review response for #$ISSUE" || true
+          git push origin "HEAD:$BRANCH"
+          replies=".governance/harness/runs/GH-$ISSUE/review-replies.md"
+          [ -f "$replies" ] && gh pr comment "$PR" --body-file "$replies"
+          gh pr ready "$PR" --undo || true

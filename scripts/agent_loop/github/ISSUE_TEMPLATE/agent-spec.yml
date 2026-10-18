@@ -1,0 +1,145 @@
+name: "Agent spec"
+description: "Hand a bounded unit of work to the SDD++ agent loop. You write the spec; the loop plans, builds, verifies and opens a pull request for your review."
+title: "[AGENT] "
+labels: ["sdd:spec"]
+body:
+
+  - type: markdown
+    attributes:
+      value: |
+        ## What happens after you submit
+        1. **Intake** checks this form. Missing or malformed fields get a comment and the `sdd:needs-spec` label. Edit the issue to re-run it.
+        2. **Plan.** An agent drafts a plan with a challenge block (concerns and alternatives) and posts a summary here.
+        3. **Accept.** If you tick *pre-accept* below and the plan stays inside this ticket, your acceptance is recorded automatically. Otherwise reply `/sdd accept`.
+        4. **Build and verify.** The agent works on branch `agent/<issue>-…`, opens a draft PR, and repairs CI failures up to the attempt budget.
+        5. **You review and merge.** The loop never merges.
+
+        Commands you can comment at any time: `/sdd accept`, `/sdd revise <notes>`, `/sdd stop`, `/sdd resume`.
+
+  - type: dropdown
+    id: type
+    attributes:
+      label: "Task type"
+      options:
+        - feature
+        - bug
+        - refactor
+        - chore
+    validations:
+      required: true
+
+  - type: input
+    id: capability
+    attributes:
+      label: "Parent capability"
+      description: "An active capability id from .governance/capabilities/REGISTRY.yaml."
+      placeholder: "rate-limiter"
+    validations:
+      required: true
+
+  - type: input
+    id: one_liner
+    attributes:
+      label: "Goal, one line"
+      description: 'Start with "After this ships, ..."'
+      placeholder: "After this ships, operators can see how often each limiter rejects a burst."
+    validations:
+      required: true
+
+  - type: textarea
+    id: bigger_picture
+    attributes:
+      label: "Why it matters (50 characters or more)"
+      description: "The context that would otherwise stay in your head."
+    validations:
+      required: true
+
+  - type: textarea
+    id: done_looks_like
+    attributes:
+      label: "Done looks like"
+      description: 'An observable outcome. Avoid "works correctly".'
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_cases
+    attributes:
+      label: "Acceptance cases"
+      description: |
+        One per line as `case-id: expected behaviour`. Case ids are lowercase with hyphens.
+        The agent must write a test for each one and may not change what they say.
+      placeholder: |
+        burst-rejections-counted: each rejected acquire() increments limiter.rejections by exactly 1
+        counter-survives-refill: rejections is not reset when tokens refill
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: allowed_paths
+    attributes:
+      label: "Paths the agent may change"
+      description: "One glob per line. The pull request is refused if its diff leaves these paths."
+      placeholder: |
+        src/rate_limiter/**
+        tests/contract/test_rate_limiter.py
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: "Non-goals"
+      description: "One per line. The plan must repeat each of these word for word."
+      placeholder: |
+        Do not change the public acquire() signature.
+        Do not add a metrics library dependency.
+    validations:
+      required: true
+
+  - type: textarea
+    id: do_not_modify
+    attributes:
+      label: "Extra protected paths (optional)"
+      description: "Globs to protect on top of the defaults (principles, specs, AGENTS.md, workflows)."
+      render: text
+
+  - type: dropdown
+    id: autonomy
+    attributes:
+      label: "Autonomy profile"
+      description: "supervised waits for /sdd accept even if pre-accept is ticked. bounded is the default."
+      options:
+        - bounded
+        - supervised
+    validations:
+      required: true
+
+  - type: input
+    id: owner
+    attributes:
+      label: "Owner"
+      description: "Your GitHub handle. You are the person who reviews and merges the result."
+      placeholder: "@your-handle"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: pre_accept
+    attributes:
+      label: "Plan acceptance"
+      options:
+        - label: "I pre-accept a plan that repeats every non-goal above, protects every path above, touches only the allowed paths and covers every acceptance case. Record me as the acceptor."
+          required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: "Before submitting"
+      options:
+        - label: "I wrote this spec myself. It is not AI-generated text I have not read."
+          required: true
+        - label: "I checked existing findings for this capability."
+          required: true

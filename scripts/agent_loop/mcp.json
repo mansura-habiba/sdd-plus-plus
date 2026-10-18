@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sdd-governance": {
+      "command": "sdd",
+      "args": ["serve", "--target", "."]
+    }
+  }
+}

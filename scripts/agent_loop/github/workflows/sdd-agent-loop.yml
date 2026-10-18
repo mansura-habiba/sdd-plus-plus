@@ -1,0 +1,192 @@
+name: SDD agent loop
+run-name: "SDD agent loop · #${{ github.event.issue.number || inputs.issue }}"
+
+# Entry point of the ticket-to-PR loop. Design: docs/self-healing-agent-loop.md
+#
+# A person opens an "Agent spec" issue (label sdd:spec). This workflow routes the
+# event to intake + plan, records acceptance, and starts the build. Repairs and
+# the "ready for review" step live in sdd-agent-heal.yml.
+#
+# Kill switch: the repository variable SDD_AGENT_LOOP_ENABLED must be "true".
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "Issue number"
+        required: true
+        type: number
+      stage:
+        description: "Stage to (re)start"
+        required: true
+        type: choice
+        options: [plan, build]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  route:
+    name: Route event
+    if: >-
+      vars.SDD_AGENT_LOOP_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.issue.pull_request == null &&
+        contains(github.event.issue.labels.*.name, 'sdd:spec')))
+    runs-on: ubuntu-latest
+    outputs:
+      action: ${{ steps.r.outputs.action }}
+      issue: ${{ steps.r.outputs.issue }}
+      notes: ${{ steps.r.outputs.notes }}
+      commenter: ${{ steps.r.outputs.commenter }}
+    steps:
+      - id: r
+        env:
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          LABELS: ${{ toJSON(github.event.issue.labels.*.name) }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue }}
+          STAGE: ${{ inputs.stage }}
+          BODY: ${{ github.event.comment.body }}
+          ASSOC: ${{ github.event.comment.author_association || github.event.issue.author_association }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+        run: |
+          has() { echo "$LABELS" | grep -q "\"$1\""; }
+          out() { echo "action=$1" >> "$GITHUB_OUTPUT"; }
+          echo "issue=$ISSUE" >> "$GITHUB_OUTPUT"
+          echo "commenter=$COMMENTER" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then out "$STAGE"; exit 0; fi
+
+          case "$ASSOC" in OWNER|MEMBER|COLLABORATOR) ;; *)
+            echo "Ignoring event from author association $ASSOC"; out none; exit 0;; esac
+
+          if [ "$EVENT" = "issues" ]; then
+            if [ "$ACTION" = "labeled" ] && [ "$LABEL" != "sdd:spec" ]; then out none; exit 0; fi
+            if has "sdd:stop" || has "sdd:building" || has "sdd:verifying" || has "sdd:verified"; then out none; exit 0; fi
+            if [ "$ACTION" = "edited" ] && has "sdd:accepted"; then out none; exit 0; fi
+            out plan; exit 0
+          fi
+
+          first=$(printf '%s' "$BODY" | head -n1 | tr -d '\r')
+          case "$first" in
+            "/sdd accept"*) if has "sdd:plan-ready"; then out accept; else out none; fi ;;
+            "/sdd revise"*)
+              if has "sdd:building" || has "sdd:verifying"; then out none; exit 0; fi
+              { echo "notes<<__SDD_EOF__"; printf '%s\n' "$BODY" | sed '1s#^/sdd revise##'; echo "__SDD_EOF__"; } >> "$GITHUB_OUTPUT"
+              out plan ;;
+            "/sdd stop"*) out stop ;;
+            "/sdd resume"*) if has "sdd:accepted"; then out resume-build; else out resume-plan; fi ;;
+            *) out none ;;
+          esac
+
+  stop:
+    name: Stop (human override)
+    needs: route
+    if: needs.route.outputs.action == 'stop'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE: ${{ needs.route.outputs.issue }}
+    steps:
+      - run: |
+          gh label create "sdd:stop" --repo "$GITHUB_REPOSITORY" --color B60205 --force >/dev/null
+          gh issue edit "$ISSUE" --repo "$GITHUB_REPOSITORY" --add-label "sdd:stop"
+          for wf in sdd-agent-loop.yml sdd-agent-heal.yml; do
+            gh run list --repo "$GITHUB_REPOSITORY" --workflow "$wf" --json databaseId,displayTitle,status,headBranch \
+              --jq ".[] | select(.status==\"in_progress\" or .status==\"queued\") | select((.displayTitle|endswith(\"#$ISSUE\")) or .headBranch==\"agent/$ISSUE\") | .databaseId" \
+            | while read -r id; do [ "$id" != "$GITHUB_RUN_ID" ] && gh run cancel "$id" --repo "$GITHUB_REPOSITORY" || true; done
+          done
+          gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "Stopped by @${{ needs.route.outputs.commenter }}. No new agent step will start on this issue. Reply \`/sdd resume\` to continue from the last recorded state."
+
+  resume:
+    name: Resume (human override)
+    needs: route
+    if: startsWith(needs.route.outputs.action, 'resume-')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE: ${{ needs.route.outputs.issue }}
+      ACTION: ${{ needs.route.outputs.action }}
+    steps:
+      - run: |
+          gh issue edit "$ISSUE" --repo "$GITHUB_REPOSITORY" --remove-label "sdd:stop" --remove-label "sdd:human-required" || true
+          gh workflow run sdd-agent-loop.yml --repo "$GITHUB_REPOSITORY" --ref "${{ github.event.repository.default_branch }}" \
+            -f issue="$ISSUE" -f stage="${ACTION#resume-}"
+
+  plan:
+    name: Intake and plan
+    needs: route
+    if: needs.route.outputs.action == 'plan'
+    uses: ./.github/workflows/sdd-agent-plan.yml
+    with:
+      issue: ${{ fromJSON(needs.route.outputs.issue) }}
+      notes: ${{ needs.route.outputs.notes }}
+    secrets: inherit
+
+  accept:
+    name: Record acceptance
+    needs: route
+    if: needs.route.outputs.action == 'accept'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sdd-agent-${{ needs.route.outputs.issue }}
+    outputs:
+      accepted: ${{ steps.accept.outputs.accepted }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE: ${{ needs.route.outputs.issue }}
+      COMMENTER: ${{ needs.route.outputs.commenter }}
+    steps:
+      - id: app
+        if: vars.SDD_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.SDD_BOT_APP_ID }}
+          private-key: ${{ secrets.SDD_BOT_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          ref: agent/${{ needs.route.outputs.issue }}
+          token: ${{ steps.app.outputs.token || github.token }}
+      - uses: ./.github/actions/sdd-agent-setup
+      - id: accept
+        run: |
+          task=".governance/tasks/GH-$ISSUE.task.yaml"
+          owner=$(python -c "import yaml,sys; print(yaml.safe_load(open('$task'))['ownership']['author'])")
+          perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENTER/permission" --jq .permission)
+          if [ "@${COMMENTER,,}" != "${owner,,}" ] && [ "$perm" != "admin" ]; then
+            gh issue comment "$ISSUE" --body "Only the ticket owner ($owner) or a repository admin can accept this plan."
+            echo "accepted=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          plan_id=$(python -c "
+          import glob, yaml
+          drafts = [yaml.safe_load(open(p)) for p in sorted(glob.glob('.governance/plan/GH-$ISSUE-plan-*.plan.yaml'))]
+          print([d for d in drafts if d.get('status') == 'draft'][-1]['plan_id'])")
+          sdd plan accept --id "$plan_id" --by "@$COMMENTER"
+          git add -A .governance
+          git commit -m "Accept $plan_id" -m "Accepted-by: @$COMMENTER via /sdd accept on #$ISSUE"
+          git push origin "HEAD:agent/$ISSUE"
+          gh issue edit "$ISSUE" --add-label "sdd:accepted" --remove-label "sdd:plan-ready"
+          gh issue comment "$ISSUE" --body "Plan \`$plan_id\` accepted by @$COMMENTER. Build starting."
+          echo "accepted=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: [route, plan, accept]
+    if: >-
+      always() &&
+      (needs.plan.outputs.accepted == 'true' ||
+       needs.accept.outputs.accepted == 'true' ||
+       needs.route.outputs.action == 'build')
+    uses: ./.github/workflows/sdd-agent-build.yml
+    with:
+      issue: ${{ fromJSON(needs.route.outputs.issue) }}
+    secrets: inherit

@@ -1,0 +1,172 @@
+name: SDD agent plan
+
+# Called by sdd-agent-loop.yml. Intake, then an agent drafts the plan, then
+# deterministic checks decide whether the owner's pre-acceptance can be recorded.
+
+on:
+  workflow_call:
+    inputs:
+      issue:
+        type: number
+        required: true
+      notes:
+        type: string
+        default: ""
+    outputs:
+      accepted:
+        value: ${{ jobs.plan.outputs.accepted }}
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: sdd-agent-${{ inputs.issue }}
+    outputs:
+      accepted: ${{ steps.accept.outputs.accepted || 'false' }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE: ${{ inputs.issue }}
+      TASK: .governance/tasks/GH-${{ inputs.issue }}.task.yaml
+    steps:
+      - id: app
+        if: vars.SDD_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.SDD_BOT_APP_ID }}
+          private-key: ${{ secrets.SDD_BOT_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token || github.token }}
+
+      - uses: ./.github/actions/sdd-agent-setup
+
+      - name: Ensure loop labels exist
+        run: |
+          for l in "sdd:spec:0E8A16" "sdd:needs-spec:FBCA04" "sdd:planning:1D76DB" "sdd:plan-ready:5319E7" \
+                   "sdd:accepted:0E8A16" "sdd:building:1D76DB" "sdd:verifying:1D76DB" "sdd:verified:0E8A16" \
+                   "sdd:human-required:B60205" "sdd:stop:B60205" "sdd:needs-replan:FBCA04" "sdd:agent:C5DEF5" \
+                   "sdd:resumed:D4C5F9" "sdd:findings:C5DEF5"; do
+            gh label create "${l%:*}" --color "${l##*:}" --force >/dev/null
+          done
+
+      - name: Intake
+        id: intake
+        run: |
+          gh issue view "$ISSUE" --json title,body,author,labels > issue.json
+          if jq -e '.labels[].name | select(.=="sdd:stop")' issue.json >/dev/null; then
+            echo "Stopped by a human. Exiting."; echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          jq -r .body issue.json > body.md
+          python scripts/agent_loop/intake.py --issue "$ISSUE" \
+            --title "$(jq -r .title issue.json)" --author "$(jq -r .author.login issue.json)" \
+            --body-file body.md --report intake-report.md
+
+      - name: Report intake failure
+        if: steps.intake.outputs.ok != 'true' && hashFiles('intake-report.md') != ''
+        run: |
+          gh issue comment "$ISSUE" --body-file intake-report.md
+          gh issue edit "$ISSUE" --add-label "sdd:needs-spec" --remove-label "sdd:planning" || true
+
+      - name: Prepare branch
+        if: steps.intake.outputs.ok == 'true'
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: |
+          gh issue comment "$ISSUE" --body-file intake-report.md
+          gh issue edit "$ISSUE" --add-label "sdd:planning" --remove-label "sdd:needs-spec" --remove-label "sdd:needs-replan" || true
+          cp "$TASK" /tmp/task.yaml && rm -f "$TASK"
+          branch="agent/$ISSUE"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            git checkout -B "$branch" "origin/$branch"
+          else
+            git checkout -b "$branch"
+          fi
+          mkdir -p .governance/tasks ".governance/harness/runs/GH-$ISSUE"
+          cp /tmp/task.yaml "$TASK"
+          # Earlier drafts for this task are superseded by the new plan.
+          python - <<'PY'
+          import glob, os, yaml
+          for p in glob.glob(f".governance/plan/GH-{os.environ['ISSUE']}-plan-*.plan.yaml"):
+              d = yaml.safe_load(open(p))
+              if d.get("status") == "draft":
+                  d["status"] = "archived"
+                  yaml.safe_dump(d, open(p, "w"), sort_keys=False)
+          PY
+          if [ -n "$NOTES" ]; then printf '%s\n' "$NOTES" > ".governance/harness/runs/GH-$ISSUE/revise.md"; fi
+          git add -A .governance && git commit -m "Task card for #$ISSUE" || true
+
+      - name: Agent drafts the plan
+        id: agent
+        if: steps.intake.outputs.ok == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          allowed_bots: ${{ vars.SDD_AGENT_ALLOWED_BOTS }}
+          plugin_marketplaces: https://github.com/cursor/plugins.git
+          plugins: pstack@cursor-plugins
+          prompt: >-
+            /pstack:poteto-mode Read scripts/agent_loop/prompts/plan.md and follow it.
+            Task id: GH-${{ inputs.issue }}. Task card: .governance/tasks/GH-${{ inputs.issue }}.task.yaml.
+          claude_args: >-
+            --mcp-config scripts/agent_loop/mcp.json
+            --max-turns 60
+            --allowedTools "mcp__sdd-governance,Read,Write,Edit,Glob,Grep,Agent,Skill,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(sdd validate:*),Bash(sdd plan new:*),Bash(sdd plan list:*),Bash(sdd plan show:*),Bash(rg:*),Bash(ls:*)"
+            --disallowedTools "Bash(git push:*),Bash(gh:*),Bash(sdd plan accept:*),Bash(curl:*)"
+            --json-schema '{"type":"object","properties":{"plan_id":{"type":"string"}},"required":["plan_id"]}'
+
+      - name: Validate and check scope
+        id: scope
+        if: steps.intake.outputs.ok == 'true'
+        env:
+          PLAN_ID: ${{ fromJSON(steps.agent.outputs.structured_output || '{}').plan_id }}
+        run: |
+          plan=".governance/plan/$PLAN_ID.plan.yaml"
+          [ -f "$plan" ] || plan=$(find .governance/plan -name "GH-$ISSUE-plan-*.plan.yaml" | sort -V | tail -n1)
+          echo "plan=$plan" >> "$GITHUB_OUTPUT"
+          sdd validate
+          python scripts/agent_loop/diff_guard.py --task "$TASK" --strict
+          python scripts/agent_loop/scope_check.py --task "$TASK" --plan "$plan" --summary plan-summary.md
+
+      - name: Push plan and report
+        if: steps.intake.outputs.ok == 'true'
+        run: |
+          git add -A .governance && git commit -m "Draft plan for #$ISSUE" || true
+          git push origin "HEAD:agent/$ISSUE"
+          gh issue comment "$ISSUE" --body-file plan-summary.md
+          gh issue edit "$ISSUE" --remove-label "sdd:planning" || true
+
+      - name: Record pre-acceptance
+        id: accept
+        if: >-
+          steps.intake.outputs.ok == 'true' &&
+          steps.intake.outputs.pre_accepted == 'true' &&
+          steps.scope.outputs.fits == 'true'
+        env:
+          OWNER: ${{ steps.intake.outputs.owner }}
+          PLAN_ID: ${{ steps.scope.outputs.plan_id }}
+        run: |
+          sdd plan accept --id "$PLAN_ID" --by "$OWNER"
+          git add -A .governance
+          git commit -m "Accept $PLAN_ID" -m "Accepted-by: $OWNER via the pre-accept box on #$ISSUE; scope check passed"
+          git push origin "HEAD:agent/$ISSUE"
+          gh issue edit "$ISSUE" --add-label "sdd:accepted"
+          echo "accepted=true" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the owner
+        if: steps.intake.outputs.ok == 'true' && steps.accept.outputs.accepted != 'true'
+        run: gh issue edit "$ISSUE" --add-label "sdd:plan-ready"
+
+      - name: Escalate on failure
+        if: failure()
+        run: |
+          gh issue edit "$ISSUE" --add-label "sdd:human-required" --remove-label "sdd:planning" || true
+          gh issue comment "$ISSUE" --body "Planning failed. See the [run log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Reply \`/sdd resume\` after fixing the cause."

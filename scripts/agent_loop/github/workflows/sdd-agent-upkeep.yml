@@ -1,0 +1,116 @@
+name: SDD agent upkeep
+
+# reflect   After an agent PR merges, mine its run records for lessons and open a
+#           small PR of suspected findings for a person to confirm.
+# watchdog  Every 30 minutes, find issues whose agent step died without updating
+#           its labels (a stale lease). Restart once, then hand to a person.
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  reflect:
+    if: >-
+      vars.SDD_AGENT_LOOP_ENABLED == 'true' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'agent/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+    steps:
+      - id: app
+        if: vars.SDD_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.SDD_BOT_APP_ID }}
+          private-key: ${{ secrets.SDD_BOT_PRIVATE_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token || github.token }}
+      - uses: ./.github/actions/sdd-agent-setup
+      - id: ctx
+        run: |
+          issue="${BRANCH#agent/}"
+          echo "issue=$issue" >> "$GITHUB_OUTPUT"
+          git checkout -b "sdd-findings/$issue"
+          mkdir -p .sdd-ci
+          gh pr view "$PR" --json title,body,comments,reviews > .sdd-ci/pr.json
+          gh issue edit "$issue" --remove-label "sdd:verified" --remove-label "sdd:verifying" || true
+      - id: agent
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          allowed_bots: ${{ vars.SDD_AGENT_ALLOWED_BOTS }}
+          plugin_marketplaces: https://github.com/cursor/plugins.git
+          plugins: pstack@cursor-plugins
+          prompt: >-
+            /pstack:poteto-mode Read scripts/agent_loop/prompts/reflect.md and follow it.
+            Task id: GH-${{ steps.ctx.outputs.issue }}. Run records: .governance/harness/runs/GH-${{ steps.ctx.outputs.issue }}/.
+            PR conversation: .sdd-ci/pr.json.
+          claude_args: >-
+            --mcp-config scripts/agent_loop/mcp.json
+            --max-turns 40
+            --allowedTools "mcp__sdd-governance,Read,Write,Edit,Glob,Grep,Agent,Skill,TodoWrite,Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(sdd validate:*),Bash(sdd findings list:*),Bash(rg:*),Bash(ls:*)"
+            --disallowedTools "Bash(git push:*),Bash(gh:*),Bash(curl:*),Bash(pip:*)"
+      - name: Open the findings PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          ISSUE: ${{ steps.ctx.outputs.issue }}
+        run: |
+          git add -A .governance && git commit -m "Suspected findings from #$ISSUE" || true
+          base="${{ github.event.repository.default_branch }}"
+          changed=$(git diff --name-only "origin/$base"...HEAD)
+          [ -n "$changed" ] || { echo "No lessons recorded."; exit 0; }
+          bad=$(printf '%s\n' "$changed" | grep -vE "^\.governance/(wiki/findings/[^/]+\.yaml|harness/runs/GH-$ISSUE/|progress\.md|\.progress-log\.yaml)" || true)
+          [ -z "$bad" ] || { echo "::error::Reflect may only add findings and run records. Refused: $bad"; exit 1; }
+          owner=$(python -c "import yaml; print(yaml.safe_load(open('.governance/tasks/GH-$ISSUE.task.yaml'))['ownership']['author'])")
+          git push origin "HEAD:sdd-findings/$ISSUE"
+          printf 'Closes #%s\n\nOwner handle: %s\n\nSuspected findings and loop lessons from the agent run for #%s. Each finding is `status: suspected`. Confirm, edit or delete each one, then merge.\n' \
+            "$ISSUE" "$owner" "$ISSUE" > pr-body.md
+          gh pr create --base "$base" --head "sdd-findings/$ISSUE" --title "Findings from #$ISSUE (suspected)" \
+            --body-file pr-body.md --label "sdd:findings" --reviewer "${owner#@}" || \
+          gh pr create --base "$base" --head "sdd-findings/$ISSUE" --title "Findings from #$ISSUE (suspected)" \
+            --body-file pr-body.md --label "sdd:findings"
+
+  watchdog:
+    if: >-
+      vars.SDD_AGENT_LOOP_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Release stale leases
+        run: |
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --label "sdd:spec" --limit 200 \
+            --json number,labels --jq '.[] | select([.labels[].name] | any(. == "sdd:planning" or . == "sdd:building")) | "\(.number) \([.labels[].name] | join(","))"' \
+          | while read -r n labels; do
+              live=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow sdd-agent-loop.yml --limit 100 \
+                --json displayTitle,status --jq "[.[] | select(.displayTitle | endswith(\"#$n\")) | select(.status != \"completed\")] | length")
+              [ "$live" = "0" ] || continue
+              stage=plan; case "$labels" in *sdd:building*) stage=build;; esac
+              if [[ "$labels" == *sdd:resumed* ]]; then
+                gh issue edit "$n" --repo "$GITHUB_REPOSITORY" --add-label "sdd:human-required" --remove-label "sdd:planning" --remove-label "sdd:building"
+                gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body "The $stage step died twice without finishing. Handing this to a person. Reply \`/sdd resume\` to try again."
+              else
+                gh issue edit "$n" --repo "$GITHUB_REPOSITORY" --add-label "sdd:resumed" --remove-label "sdd:planning" --remove-label "sdd:building"
+                gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body "Watchdog: the $stage step stopped without updating its state. Restarting it once."
+                gh workflow run sdd-agent-loop.yml --repo "$GITHUB_REPOSITORY" --ref "${{ github.event.repository.default_branch }}" -f issue="$n" -f stage="$stage"
+              fi
+            done

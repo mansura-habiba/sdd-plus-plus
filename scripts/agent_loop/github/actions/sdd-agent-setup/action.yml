@@ -1,0 +1,28 @@
+name: "SDD agent setup"
+description: "Install the sdd CLI and helper deps, and load the pstack model rule for Claude Code."
+inputs:
+  sdd-install:
+    description: "pip requirement for sdd. This repo dogfoods its own source; adopters use the released package."
+    default: "-e .[serve]"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - shell: bash
+      env:
+        SDD_INSTALL: ${{ inputs.sdd-install }}
+      run: |
+        python -m pip install --quiet --upgrade pip
+        python -m pip install --quiet $SDD_INSTALL pyyaml "jsonschema[format]" pytest
+        sdd --version
+    - shell: bash
+      run: |
+        mkdir -p ~/.claude/rules
+        cp scripts/agent_loop/pstack-models.md ~/.claude/rules/pstack-models.md
+        git config --global user.name "sdd-agent"
+        git config --global user.email "sdd-agent@users.noreply.github.com"
+        # Scratch files the workflow writes next to the checkout. Excluded so the diff guard ignores them.
+        printf '%s\n' '.sdd-ci/' 'issue.json' 'body.md' 'intake-report.md' 'plan-summary.md' 'pr-body.md' \
+          '*.egg-info/' '__pycache__/' '.pytest_cache/' >> .git/info/exclude
